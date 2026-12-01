@@ -32,6 +32,7 @@ const { MessageFlags } = require('discord.js');
 const { createSessionExpiredEmbed, createCodeExpiredEmbed, createTooManyAttemptsEmbed, createGenericErrorEmbed, createInvalidCodeEmbed, createInvalidEmailEmbed, createVerificationSuccessEmbed, createCodeSentEmbed } = require('./utils/embeds');
 const { resolveVerificationRoles, takeEmailOwnership, displacePreviousHolder } = require('./utils/resolveVerificationRoles');
 const { removeVerifiedStatusOnShard } = require('./utils/removeVerifiedStatus');
+const allowlist = require('./utils/allowlistRoles');
 const ErrorNotifier = require('./utils/ErrorNotifier');
 const { throttledNotify } = require('./utils/notifyThrottle');
 const { describeSku, getCurrency, buildGetBotRow } = require('./utils/premiumButtons');
@@ -124,7 +125,11 @@ const bot = new Discord.Client({
         Discord.GatewayIntentBits.GuildMessageReactions,
         Discord.GatewayIntentBits.Guilds,
         Discord.GatewayIntentBits.GuildMessages,
-        Discord.GatewayIntentBits.GuildMembers
+        Discord.GatewayIntentBits.GuildMembers,
+        // Privileged: lets the bot read the roster files dropped into the allowlist
+        // channel (attachments are withheld without it). Enable "Message Content
+        // Intent" in the Developer Portal, or login fails with "disallowed intents".
+        Discord.GatewayIntentBits.MessageContent
     ],
     partials: [Discord.Partials.Channel]
 });
@@ -767,6 +772,8 @@ bot.on("guildMemberAdd", async member => {
     // Other bots can't verify by email. Without this they got the unverified role, which
     // can lock them out of channels, and an auto-verify DM they can never read.
     if (member.user.bot) return
+    // Roster members get their role straight away; runs alongside the settings below.
+    allowlist.handleMemberJoin(member).catch(e => console.error('[Allowlist] Join handling failed:', e))
     await database.getServerSettings(member.guild.id, async serverSettings => {
         analytics.capture({
             event: 'member_joined',
@@ -794,6 +801,11 @@ bot.on("guildMemberAdd", async member => {
             await sendVerifyMessage(member.guild, member.user)
         }
     })
+})
+
+// Roster files dropped into the allowlist channel.
+bot.on('messageCreate', message => {
+    allowlist.handleRosterMessage(message).catch(e => console.error('[Allowlist] Upload handling failed:', e))
 })
 
 bot.on('guildCreate', guild => {
@@ -1186,6 +1198,12 @@ bot.on('messageReactionAdd', async (reaction, user) => {
 });
 
 bot.on('interactionCreate', async interaction => {
+    // Member allowlist: the "Get my role" button and its email popup.
+    if ((interaction.isButton() || interaction.isModalSubmit()) && interaction.customId.startsWith('allowlist:')) {
+        await allowlist.handleInteraction(interaction)
+        return
+    }
+
     // Setup-wizard select menus (role / channel pickers on the ephemeral wizard message)
     if (interaction.isRoleSelectMenu() || interaction.isChannelSelectMenu()) {
         if (interaction.customId.startsWith('setup')) {

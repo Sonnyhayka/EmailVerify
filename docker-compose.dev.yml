@@ -1,0 +1,8 @@
+services:
+  app:
+    build: .
+    ports:
+      # Bound to this machine only: the stats/webhook API is not for the local network.
+      - 127.0.0.1:8181:8181
+    volumes:
+      - ./config:/usr/app/config

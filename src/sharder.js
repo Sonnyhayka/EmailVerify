@@ -37,7 +37,7 @@ manager.on('shardCreate', (shard) => {
 
   try {
     await manager.spawn();
-    if (typeof topggToken !== 'undefined') {
+    if (topggToken) {
       const poster = AutoPoster(topggToken, manager);
       poster.on('error', () => {});
       console.log('Posting stats to topGG via manager!');

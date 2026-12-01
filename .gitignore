@@ -12,3 +12,7 @@ config/ServerStatsHistory.log
 site
 .playwright-mcp
 *.pyc
+# Rosters hold real names and emails: never commit them.
+*.xlsx
+*.xls
+roster*.csv

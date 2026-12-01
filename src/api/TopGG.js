@@ -11,7 +11,7 @@ const {topggToken} = require("../../config/config.json");
 const {AutoPoster} = require("topgg-autoposter");
 
 module.exports = function (bot) {
-    if (topggToken !== undefined) {
+    if (topggToken) {
         const poster = AutoPoster(topggToken, bot);
         poster.on("error", _ => {
         })

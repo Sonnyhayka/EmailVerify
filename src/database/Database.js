@@ -409,6 +409,35 @@ class Database {
                 PRIMARY KEY (kind, scope)
             );`)
         })
+        this.runMigration(31, async (m) => {
+            // Member allowlist (see src/utils/allowlistRoles.js): moderators upload a roster
+            // of Discord usernames and the role each should get, and the bot grants it when
+            // the member is (or becomes) part of the server. `discord` is the lowercased
+            // username, or a numeric user ID. The email is kept only as an MD5 hash, like
+            // the rest of the bot's stored addresses.
+            await m.run(`CREATE TABLE IF NOT EXISTS allowlist_entries(
+                guildID TEXT NOT NULL,
+                discord TEXT NOT NULL,
+                emailHash TEXT,
+                roleIds TEXT NOT NULL DEFAULT '[]',
+                updatedAt INTEGER NOT NULL,
+                PRIMARY KEY (guildID, discord)
+            );`)
+            // The channel moderators drop roster files into.
+            await m.run(`CREATE TABLE IF NOT EXISTS allowlist_channels(
+                guildID TEXT PRIMARY KEY,
+                channelID TEXT NOT NULL
+            );`)
+        })
+        this.runMigration(32, async (m) => {
+            // Members confirm their roster entry by typing its email: claimedBy is the
+            // user ID that did, so later roster changes (Mentee -> Mentor) and rejoins
+            // apply to them without asking again.
+            await m.run("ALTER TABLE allowlist_entries ADD claimedBy TEXT")
+            // The "Get my role" button message members click to confirm their email.
+            await m.run("ALTER TABLE allowlist_channels ADD panelChannelID TEXT")
+            await m.run("ALTER TABLE allowlist_channels ADD panelMessageID TEXT")
+        })
     }
 
     /**
@@ -542,6 +571,8 @@ class Database {
         this.db.run("DELETE FROM guild_api_tokens WHERE guildID = ?;", [guildID])
         this.db.run("DELETE FROM pending_verifications WHERE guildID = ?;", [guildID])
         this.db.run("DELETE FROM email_rate_limits WHERE guildID = ?;", [guildID])
+        this.db.run("DELETE FROM allowlist_entries WHERE guildID = ?;", [guildID])
+        this.db.run("DELETE FROM allowlist_channels WHERE guildID = ?;", [guildID])
         // Purchased credits and the CSV unlock stay with the server, but the opt-in to
         // spend them on every send does not: a re-added server starts on the free tier.
         this.db.run("UPDATE guild_premium SET mailMode = 'free' WHERE guildID = ?;", [guildID])
@@ -741,6 +772,186 @@ class Database {
                 if (err) return reject(err)
                 resolve(row ? row.userID : null)
             })
+        })
+    }
+
+    // ---- Member allowlist ------------------------------------------------------------
+
+    /** Parse a stored allowlist row into { discord, emailHash, roleIds, claimedBy, updatedAt }. */
+    #allowlistRow(row) {
+        let roleIds = []
+        try { roleIds = JSON.parse(row.roleIds || '[]') } catch { roleIds = [] }
+        return {
+            discord: row.discord,
+            emailHash: row.emailHash || null,
+            roleIds: Array.isArray(roleIds) ? roleIds : [],
+            claimedBy: row.claimedBy || null,
+            updatedAt: row.updatedAt
+        }
+    }
+
+    /** Every allowlist entry of the guild. */
+    getAllowlistEntries(guildID) {
+        return new Promise((resolve, reject) => {
+            this.db.all("SELECT * FROM allowlist_entries WHERE guildID = ? ORDER BY discord", [guildID], (err, rows) => {
+                if (err) return reject(err)
+                resolve((rows || []).map(row => this.#allowlistRow(row)))
+            })
+        })
+    }
+
+    /**
+     * The allowlist entry for a member: the one they already confirmed, else the one
+     * listing their user ID, else the one listing their username.
+     * @returns {Promise<?{discord: string, emailHash: ?string, roleIds: string[], claimedBy: ?string, updatedAt: number}>}
+     */
+    getAllowlistEntryForUser(guildID, userID, username) {
+        const id = String(userID)
+        const name = String(username || '').toLowerCase()
+        return new Promise((resolve, reject) => {
+            this.db.all(
+                "SELECT * FROM allowlist_entries WHERE guildID = ? AND (claimedBy = ? OR discord IN (?, ?))",
+                [guildID, id, id, name],
+                (err, rows) => {
+                    if (err) return reject(err)
+                    if (!rows || rows.length === 0) return resolve(null)
+                    const best = rows.find(row => row.claimedBy === id)
+                        || rows.find(row => row.discord === id)
+                        || rows.find(row => row.discord === name)
+                    resolve(this.#allowlistRow(best))
+                }
+            )
+        })
+    }
+
+    /**
+     * Insert or update allowlist entries in one transaction. An entry keeps the member
+     * who confirmed it (claimedBy) unless its email changed, which asks them again.
+     * @param {Array<{discord: string, emailHash: ?string, roleIds: string[]}>} entries
+     * @returns {Promise<{ added: number, updated: number, previous: Map<string, string[]> }>}
+     *   previous maps each updated entry to the role IDs it had before
+     */
+    upsertAllowlistEntries(guildID, entries) {
+        return new Promise((resolve, reject) => {
+            this.db.serialize(() => {
+                this.db.run("BEGIN IMMEDIATE", (beginErr) => {
+                    if (beginErr) return reject(beginErr)
+                    const fail = (err) => this.db.run("ROLLBACK", () => reject(err))
+                    this.db.all("SELECT * FROM allowlist_entries WHERE guildID = ?", [guildID], (err, rows) => {
+                        if (err) return fail(err)
+                        const existing = new Map((rows || []).map(row => [row.discord, this.#allowlistRow(row)]))
+                        const previous = new Map()
+                        let added = 0
+                        let updated = 0
+                        const now = Date.now()
+                        let runErr = null
+                        const statement = this.db.prepare(
+                            "INSERT OR REPLACE INTO allowlist_entries(guildID, discord, emailHash, roleIds, claimedBy, updatedAt) VALUES (?, ?, ?, ?, ?, ?)",
+                            (prepErr) => { if (prepErr && !runErr) runErr = prepErr }
+                        )
+                        for (const entry of entries) {
+                            const old = existing.get(entry.discord)
+                            let claimedBy = null
+                            if (old) {
+                                updated++
+                                previous.set(entry.discord, old.roleIds)
+                                if (old.emailHash === (entry.emailHash || null)) claimedBy = old.claimedBy
+                            } else {
+                                added++
+                            }
+                            statement.run(
+                                [guildID, entry.discord, entry.emailHash || null, JSON.stringify(entry.roleIds), claimedBy, now],
+                                (e) => { if (e && !runErr) runErr = e }
+                            )
+                        }
+                        statement.finalize((finalizeErr) => {
+                            if (finalizeErr || runErr) return fail(finalizeErr || runErr)
+                            this.db.run("COMMIT", (commitErr) => {
+                                if (commitErr) return fail(commitErr)
+                                resolve({ added, updated, previous })
+                            })
+                        })
+                    })
+                })
+            })
+        })
+    }
+
+    /** Remove one entry. Resolves with the removed entry, or null when there was none. */
+    removeAllowlistEntry(guildID, discord) {
+        return new Promise((resolve, reject) => {
+            this.db.get("SELECT * FROM allowlist_entries WHERE guildID = ? AND discord = ?", [guildID, discord], (err, row) => {
+                if (err) return reject(err)
+                if (!row) return resolve(null)
+                this.db.run("DELETE FROM allowlist_entries WHERE guildID = ? AND discord = ?", [guildID, discord], (delErr) => {
+                    if (delErr) return reject(delErr)
+                    resolve(this.#allowlistRow(row))
+                })
+            })
+        })
+    }
+
+    /** Record which member confirmed an entry by typing its email. */
+    setAllowlistClaim(guildID, discord, userID) {
+        return new Promise((resolve, reject) => {
+            this.db.run("UPDATE allowlist_entries SET claimedBy = ? WHERE guildID = ? AND discord = ?", [userID, guildID, discord], (err) => {
+                if (err) return reject(err)
+                resolve()
+            })
+        })
+    }
+
+    /** Remove every entry of the guild. Resolves with the number removed. */
+    clearAllowlist(guildID) {
+        return new Promise((resolve, reject) => {
+            this.db.run("DELETE FROM allowlist_entries WHERE guildID = ?", [guildID], function (err) {
+                if (err) return reject(err)
+                resolve(this.changes)
+            })
+        })
+    }
+
+    /** The roster upload channel, or null. */
+    getAllowlistChannel(guildID) {
+        return new Promise((resolve, reject) => {
+            this.db.get("SELECT channelID FROM allowlist_channels WHERE guildID = ?", [guildID], (err, row) => {
+                if (err) return reject(err)
+                resolve(row && row.channelID ? row.channelID : null)
+            })
+        })
+    }
+
+    /** Set (or with null, unset) the roster upload channel. Keeps the panel. */
+    setAllowlistChannel(guildID, channelID) {
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                `INSERT INTO allowlist_channels(guildID, channelID) VALUES (?, ?)
+                 ON CONFLICT(guildID) DO UPDATE SET channelID = excluded.channelID`,
+                [guildID, channelID || ''],
+                (err) => (err ? reject(err) : resolve())
+            )
+        })
+    }
+
+    /** Where the "Get my role" panel was posted: { channelID, messageID } or null. */
+    getAllowlistPanel(guildID) {
+        return new Promise((resolve, reject) => {
+            this.db.get("SELECT panelChannelID, panelMessageID FROM allowlist_channels WHERE guildID = ?", [guildID], (err, row) => {
+                if (err) return reject(err)
+                resolve(row && row.panelChannelID ? { channelID: row.panelChannelID, messageID: row.panelMessageID } : null)
+            })
+        })
+    }
+
+    /** Remember where the "Get my role" panel was posted. Keeps the upload channel. */
+    setAllowlistPanel(guildID, channelID, messageID) {
+        return new Promise((resolve, reject) => {
+            this.db.run(
+                `INSERT INTO allowlist_channels(guildID, channelID, panelChannelID, panelMessageID) VALUES (?, '', ?, ?)
+                 ON CONFLICT(guildID) DO UPDATE SET panelChannelID = excluded.panelChannelID, panelMessageID = excluded.panelMessageID`,
+                [guildID, channelID, messageID],
+                (err) => (err ? reject(err) : resolve())
+            )
         })
     }
 
